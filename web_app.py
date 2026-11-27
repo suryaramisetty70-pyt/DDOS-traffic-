@@ -54,23 +54,30 @@ for m in all_models.values():
     if hasattr(m, "n_jobs"):
         m.n_jobs = 1
 
-last_analyzed_df = None
+@app.errorhandler(413)
+def upload_too_large(error):
+    return jsonify(error="Upload a CSV smaller than 32 MB."), 413
 
 def preprocess_and_predict(df_input: pd.DataFrame, model_name="Random Forest"):
     model = all_models.get(model_name, best_model)
     
-    clean_df = df_input.copy()
-    drop_candidates = ["Flow ID", "Source IP", "Source Port", "Destination IP", "Destination Port", "Protocol", "Timestamp", "Label"]
-    clean_df = clean_df.drop(columns=[c for c in drop_candidates if c in clean_df.columns], errors="ignore")
-    
-    # Fill any missing features
-    for col in feature_columns:
-        if col not in clean_df.columns:
-            clean_df[col] = 0.0
-            
-    clean_df = clean_df[feature_columns].copy()
-    clean_df = clean_df.replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    
+    df_input = df_input.rename(columns=lambda name: name.strip())
+    if df_input.empty:
+        raise ValueError("The CSV contains no traffic records.")
+    if not df_input.columns.is_unique:
+        raise ValueError("The CSV contains duplicate column names.")
+    present = [col for col in feature_columns if col in df_input]
+    if not present:
+        raise ValueError("No traffic features found. Include columns such as Flow Duration or Flow Packets/s.")
+    try:
+        numeric = df_input[present].apply(pd.to_numeric, errors="raise")
+    except ValueError as exc:
+        raise ValueError("Traffic feature columns must contain numeric values.") from exc
+    numeric = numeric.replace([np.inf, -np.inf], np.nan)
+    if numeric.isna().all(axis=1).any():
+        raise ValueError("Each record must contain at least one finite traffic measurement.")
+    clean_df = numeric.reindex(columns=feature_columns, fill_value=0.0).fillna(0.0)
+
     X_scaled = scaler.transform(clean_df.to_numpy(dtype=np.float64))
     preds = model.predict(X_scaled)
     
@@ -145,9 +152,9 @@ def preprocess_and_predict(df_input: pd.DataFrame, model_name="Random Forest"):
 def index():
     return render_template("index.html")
 
-@app.route("/api/analyze", methods=["POST"])
-def analyze():
-    global last_analyzed_df
+@app.post("/api/export", defaults={"export_csv": True})
+@app.post("/api/analyze", defaults={"export_csv": False})
+def analyze(export_csv):
     model_name = request.form.get("model", "Random Forest")
     sample_type = request.form.get("sample", "")
     
@@ -175,8 +182,16 @@ def analyze():
         
     try:
         results = preprocess_and_predict(df, model_name=model_name)
-        last_analyzed_df = results.pop("result_df")
+        frame = results.pop("result_df")
+        if export_csv:
+            output = io.BytesIO()
+            frame.to_csv(output, index=False)
+            output.seek(0)
+            return send_file(output, mimetype="text/csv", as_attachment=True,
+                             download_name="ddos_inspection_report.csv")
         return jsonify(results)
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     except Exception as e:
         return jsonify({"error": f"Inference pipeline error: {str(e)}"}), 500
 
@@ -202,22 +217,6 @@ def benchmarks():
 @app.route("/api/charts/<filename>", methods=["GET"])
 def get_chart(filename):
     return send_from_directory(OUTPUTS_DIR, filename)
-
-@app.route("/api/export", methods=["GET"])
-def export():
-    global last_analyzed_df
-    if last_analyzed_df is None:
-        return "No analysis data available to export.", 400
-        
-    output = io.BytesIO()
-    last_analyzed_df.to_csv(output, index=False)
-    output.seek(0)
-    return send_file(
-        output,
-        mimetype="text/csv",
-        as_attachment=True,
-        download_name="ddos_inspection_report.csv"
-    )
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))

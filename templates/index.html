@@ -163,6 +163,8 @@
                 </div>
             </div>
 
+            <p id="analysisStatus" role="status" class="text-sm text-cyan-200"></p>
+
             <!-- DYNAMIC THREAT ALERT BANNER (Revealed on analysis) -->
             <div id="threatAlertContainer" class="hidden"></div>
 
@@ -223,10 +225,10 @@
                         <p class="text-xs text-slate-400">Showing classification verdicts, confidence levels, and flag counts</p>
                     </div>
                     <div class="flex items-center gap-3">
-                        <input type="text" id="tableSearch" placeholder="Filter by verdict or rate..." onkeyup="filterTable()" class="bg-cyber-card border border-cyber-border px-3 py-1.5 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500">
-                        <a href="/api/export" class="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-black font-semibold text-xs rounded-lg transition flex items-center gap-2">
+                        <input type="text" id="tableSearch" placeholder="Filter by verdict or rate..." oninput="filterTable()" class="bg-cyber-card border border-cyber-border px-3 py-1.5 rounded-lg text-xs text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500">
+                        <button type="button" onclick="downloadReport()" class="px-3.5 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-black font-semibold text-xs rounded-lg transition flex items-center gap-2">
                             <i class="fa-solid fa-download"></i> Download Audit CSV
-                        </a>
+                        </button>
                     </div>
                 </div>
 
@@ -526,6 +528,7 @@
         async function handleFileUpload(event) {
             const file = event.target.files[0];
             if (!file) return;
+            event.target.value = '';
 
             document.getElementById('fileNameDisplay').textContent = file.name;
             document.getElementById('fileNameDisplay').classList.remove('hidden');
@@ -548,20 +551,68 @@
             await submitAnalysis(formData);
         }
 
+        let requestNumber = 0;
+        let selectedInput = null;
+        let completedInput = null;
+        const statusLine = document.getElementById('analysisStatus');
+
+        function hideResults() {
+            for (const id of ['threatAlertContainer', 'kpiContainer', 'chartsContainer', 'tableContainer']) {
+                document.getElementById(id).classList.add('hidden');
+            }
+        }
+
+        async function requestAnalysis(url, formData) {
+            const response = await fetch(url, {method: 'POST', body: formData});
+            if (!response.ok) {
+                const error = await response.json().catch(() => ({}));
+                throw new Error(error.error || 'Request failed (HTTP ' + response.status + ').');
+            }
+            return response;
+        }
+
         async function submitAnalysis(formData) {
+            const current = ++requestNumber;
+            selectedInput = formData;
+            completedInput = null;
+            hideResults();
+            statusLine.textContent = 'Analyzing traffic…';
             try {
-                const response = await fetch('/api/analyze', {
-                    method: 'POST',
-                    body: formData
-                });
+                const response = await requestAnalysis('/api/analyze', formData);
                 const data = await response.json();
-                if (data.error) {
-                    alert('Error: ' + data.error);
-                    return;
-                }
+                if (current !== requestNumber) return;
+                document.getElementById('tableSearch').value = '';
                 renderDashboard(data);
+                completedInput = formData;
+                statusLine.textContent = 'Analyzed ' + data.total + ' traffic records.';
             } catch (err) {
-                alert('Connection error: ' + err.message);
+                if (current !== requestNumber) return;
+                hideResults();
+                statusLine.textContent = 'Analysis failed. ' + err.message;
+            }
+        }
+
+        document.getElementById('modelSelector').addEventListener('change', event => {
+            if (selectedInput) {
+                selectedInput.set('model', event.target.value);
+                submitAnalysis(selectedInput);
+            }
+        });
+
+        async function downloadReport() {
+            if (!completedInput) return;
+            const current = requestNumber;
+            try {
+                const response = await requestAnalysis('/api/export', completedInput);
+                const blob = await response.blob();
+                if (current !== requestNumber) return;
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(blob);
+                link.download = 'ddos_inspection_report.csv';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+            } catch (err) {
+                if (current === requestNumber) statusLine.textContent = 'Export failed. ' + err.message;
             }
         }
 
@@ -622,7 +673,11 @@
             threatElem.style.color = data.threat_color;
 
             // 3. Render Charts
-            renderCharts(data);
+            if (typeof Chart === 'function') {
+                renderCharts(data);
+            } else {
+                document.getElementById('chartsContainer').classList.add('hidden');
+            }
 
             // 4. Populate Table
             renderTable(data.table_rows);
